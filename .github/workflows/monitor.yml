@@ -1,0 +1,49 @@
+
+name: BLS Slot Monitor
+
+on:
+  schedule:
+    - cron: "3,13,23,33,43,53 * * * *"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: bls-slot-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+
+    steps:
+      - name: Download project
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          playwright install --with-deps chromium
+
+      - name: Run BLS monitor
+        env:
+          BLS_LOGIN_URL: ${{ secrets.BLS_LOGIN_URL }}
+          BLS_EMAIL: ${{ secrets.BLS_EMAIL }}
+          BLS_PASSWORD: ${{ secrets.BLS_PASSWORD }}
+
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+
+        run: python monitor.py
