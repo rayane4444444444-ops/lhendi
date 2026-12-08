@@ -7,9 +7,10 @@ import requests
 from datetime import datetime
 from playwright.async_api import async_playwright
 
-# ==============================
+
+# ==========================================
 # CONFIGURATION
-# ==============================
+# ==========================================
 
 BLS_URL = os.getenv("BLS_LOGIN_URL", "")
 EMAIL = os.getenv("BLS_EMAIL", "")
@@ -18,10 +19,13 @@ PASSWORD = os.getenv("BLS_PASSWORD", "")
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-REPO = os.getenv("GITHUB_REPOSITORY", "")
-GH_TOKEN = os.getenv("GH_TOKEN", "")
-
-WORKFLOW_FILE = "monitor.yml"
+NO_SLOTS = [
+    "no slots available",
+    "no appointment slots available",
+    "no slots are available",
+    "no appointment slots are available",
+    "there are no available slots",
+]
 
 SECURITY_WORDS = [
     "captcha",
@@ -33,23 +37,33 @@ SECURITY_WORDS = [
     "security notification",
     "account has been blocked",
     "suspended",
-    "access denied"
-]
-
-NO_SLOTS = [
-    "no slots available",
-    "no appointment slots available"
+    "access denied",
 ]
 
 
-# ==============================
-# TELEGRAM
-# ==============================
+# ==========================================
+# CUSTOM STOP FOR CURRENT RUN ONLY
+# ==========================================
+
+class MonitorStop(Exception):
+    pass
+
+
+def stop(title, message):
+    notify(title, message)
+    print(f"{title}: {message}")
+    raise MonitorStop(message)
+
+
+# ==========================================
+# TELEGRAM NOTIFICATIONS
+# ==========================================
 
 def notify(title, message):
+
     if not BOT_TOKEN or not CHAT_ID:
         print("Telegram credentials missing.")
-        return
+        return False
 
     text = (
         "━━━━━━━━━━━━━━━━━━\n"
@@ -65,94 +79,92 @@ def notify(title, message):
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            data={"chat_id": CHAT_ID, "text": text},
-            timeout=20
-        )
-        response.raise_for_status()
-        print("Telegram notification sent.")
-    except requests.RequestException as error:
-        print("Telegram error:", error)
-
-
-# ==============================
-# STOP FUTURE SCHEDULED RUNS
-# ==============================
-
-def disable_workflow():
-    if not REPO or not GH_TOKEN:
-        print("Cannot disable workflow: GitHub token unavailable.")
-        return
-
-    url = (
-        f"https://api.github.com/repos/{REPO}/actions/"
-        f"workflows/{WORKFLOW_FILE}/disable"
-    )
-
-    try:
-        response = requests.put(
-            url,
-            headers={
-                "Authorization": f"Bearer {GH_TOKEN}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28"
+            data={
+                "chat_id": CHAT_ID,
+                "text": text,
             },
-            timeout=20
+            timeout=20,
         )
+
         response.raise_for_status()
-        print("Scheduled monitoring disabled.")
-    except requests.RequestException as error:
-        print("Could not disable workflow:", error)
+
+        result = response.json()
+
+        if not result.get("ok"):
+            print("Telegram rejected notification:", result)
+            return False
+
+        print("Telegram notification sent.")
+        return True
+
+    except (requests.RequestException, ValueError) as error:
+        print("Telegram error:", error)
+        return False
 
 
-def stop(title, message):
-    notify(title, message)
-    disable_workflow()
-    sys.exit(0)
-
-
-# ==============================
+# ==========================================
 # PAGE HELPERS
-# ==============================
+# ==========================================
 
 async def page_text(page):
     return (await page.locator("body").inner_text()).lower()
 
 
 async def check_security(page):
+
     text = await page_text(page)
-    return [word for word in SECURITY_WORDS if word in text]
+
+    return [
+        word for word in SECURITY_WORDS
+        if word in text
+    ]
 
 
-async def click_text(page, expression, description, timeout=12000):
+async def click_text(
+    page,
+    expression,
+    description,
+    timeout=12000
+):
+
     locator = page.get_by_text(
         re.compile(expression, re.I)
     ).first
 
-    await locator.wait_for(state="visible", timeout=timeout)
+    await locator.wait_for(
+        state="visible",
+        timeout=timeout
+    )
+
     await locator.click(timeout=timeout)
 
     print("Clicked:", description)
 
 
 async def find_visible(locator):
+
     count = await locator.count()
 
     for index in range(count):
+
         item = locator.nth(index)
+
         try:
             if await item.is_visible():
                 return item
+
         except Exception:
             pass
 
     return None
 
 
-# ==============================
-# NORMAL LOGIN
-# ==============================
+# ==========================================
+# LOGIN
+# ==========================================
 
 async def login_if_needed(page):
+
     print("Checking BLS login status...")
 
     password_field = await find_visible(
@@ -160,7 +172,12 @@ async def login_if_needed(page):
     )
 
     if not password_field:
-        print("No login form detected. Checking existing session.")
+
+        print(
+            "No login form detected. "
+            "Checking existing session."
+        )
+
         return
 
     email_fields = page.locator(
@@ -173,11 +190,17 @@ async def login_if_needed(page):
     email_field = await find_visible(email_fields)
 
     if not email_field:
-        text_fields = page.locator('input[type="text"]')
+
+        text_fields = page.locator(
+            'input[type="text"]'
+        )
+
         visible_fields = []
 
         for index in range(await text_fields.count()):
+
             item = text_fields.nth(index)
+
             if await item.is_visible():
                 visible_fields.append(item)
 
@@ -185,36 +208,50 @@ async def login_if_needed(page):
             email_field = visible_fields[0]
 
     if not email_field:
+
         stop(
             "LOGIN ERROR",
-            "Could not identify the email field. "
-            "Check the BLS login page and its form."
+            "Could not identify the BLS email field. "
+            "Manual inspection is required."
         )
 
     if not EMAIL or not PASSWORD:
-        stop("LOGIN ERROR", "BLS credentials are missing.")
 
-    print("Filling normal login form.")
+        stop(
+            "LOGIN ERROR",
+            "BLS credentials are missing."
+        )
+
+    print("Filling BLS login form.")
 
     await email_field.fill(EMAIL)
     await password_field.fill(PASSWORD)
 
     submit = await find_visible(
         page.locator(
-            'button[type="submit"], input[type="submit"]'
+            'button[type="submit"], '
+            'input[type="submit"]'
         )
     )
 
     if not submit:
+
         submit = await find_visible(
             page.get_by_role(
                 "button",
-                name=re.compile(r"login|log in|sign in", re.I)
+                name=re.compile(
+                    r"login|log in|sign in",
+                    re.I
+                )
             )
         )
 
     if not submit:
-        stop("LOGIN ERROR", "Login button was not identified.")
+
+        stop(
+            "LOGIN ERROR",
+            "Login button was not identified."
+        )
 
     await submit.click()
 
@@ -223,11 +260,12 @@ async def login_if_needed(page):
     challenges = await check_security(page)
 
     if challenges:
+
         stop(
             "SECURITY CHALLENGE",
-            "BLS requested verification: "
+            "BLS requested additional verification: "
             + ", ".join(challenges)
-            + ". Monitoring has been disabled. Complete verification manually."
+            + ". Manual verification may be required."
         )
 
     remaining_password = await find_visible(
@@ -235,36 +273,44 @@ async def login_if_needed(page):
     )
 
     if remaining_password:
+
         stop(
             "LOGIN FAILED",
-            "The login form is still visible after submission. "
-            "Check your credentials or the BLS login page."
+            "The login form is still visible. "
+            "Check your credentials or the BLS page."
         )
 
     print("Login form disappeared. Continuing.")
 
 
-# ==============================
+# ==========================================
 # APPOINTMENT NAVIGATION
-# ==============================
+# ==========================================
 
 async def open_appointment(page):
+
+    print("Opening appointment section...")
+
     text = await page_text(page)
 
     if "more actions" not in text:
+
         await click_text(
             page,
             r"^manage appointment$",
             "Manage Appointment"
         )
+
         await page.wait_for_timeout(3000)
 
     challenges = await check_security(page)
 
     if challenges:
+
         stop(
             "SECURITY WARNING",
-            "Verification appeared while opening Manage Appointment."
+            "Verification appeared while opening "
+            "Manage Appointment."
         )
 
     await click_text(
@@ -272,6 +318,8 @@ async def open_appointment(page):
         r"^more actions$",
         "More Actions"
     )
+
+    await page.wait_for_timeout(1500)
 
     await click_text(
         page,
@@ -281,28 +329,37 @@ async def open_appointment(page):
 
     await page.wait_for_timeout(5000)
 
+    print("Appointment navigation completed.")
 
-# ==============================
-# SLOT CHECK
-# ==============================
+
+# ==========================================
+# APPOINTMENT SLOT CHECK
+# ==========================================
 
 async def check_slots(page):
-    print("Checking appointment slots...")
 
-    # Wait for the appointment screen.
+    print("Checking appointment availability...")
+
     try:
+
         await page.get_by_text(
             re.compile(
                 r"appointment slots|select appointment date",
                 re.I
             )
         ).first.wait_for(timeout=20000)
+
     except Exception:
-        pass
+
+        print(
+            "Expected appointment text was not detected "
+            "during initial wait."
+        )
 
     challenges = await check_security(page)
 
     if challenges:
+
         stop(
             "SECURITY WARNING",
             "BLS displayed a security or verification challenge."
@@ -310,42 +367,68 @@ async def check_slots(page):
 
     text = await page_text(page)
 
+    # CASE 1: Explicit no-slots message
+
     if any(phrase in text for phrase in NO_SLOTS):
-        notify(
-            "NO SLOTS AVAILABLE",
-            "BLS explicitly displayed its no-slots message.\n"
-            "Monitoring will continue."
+
+        print("NO SLOTS AVAILABLE.")
+
+        print(
+            "Check completed successfully. "
+            "The next scheduled run will continue."
         )
-        print("No slots.")
+
         return
+
+    # CASE 2: Appointment screen detected,
+    # but availability is not confirmed.
 
     if (
         "appointment slots" in text
         or "select appointment date" in text
     ):
+
         stop(
-            "🚨 POSSIBLE SLOTS",
-            "The appointment screen loaded, but no recognized "
-            "no-slots message appeared.\n"
-            "Availability is NOT confirmed. Open BLS and verify manually."
+            "POSSIBLE APPOINTMENT AVAILABILITY",
+            "The appointment page loaded, but the script "
+            "could not confirm whether slots are available.\n\n"
+            "This is NOT a confirmed appointment slot.\n"
+            "Please open BLS and verify manually."
         )
+
+    # CASE 3: Unknown page
 
     stop(
         "UNKNOWN PAGE",
-        "The expected appointment screen could not be verified. "
-        "Monitoring has been disabled to avoid unreliable checks."
+        "The expected appointment page could not be verified.\n"
+        "Manual inspection is required."
     )
 
 
-# ==============================
-# MAIN
-# ==============================
+# ==========================================
+# MAIN MONITOR
+# ==========================================
 
 async def main():
-    if not all([BLS_URL, EMAIL, PASSWORD, BOT_TOKEN, CHAT_ID]):
-        raise RuntimeError("One or more required environment variables are missing.")
 
+    required_variables = [
+        BLS_URL,
+        EMAIL,
+        PASSWORD,
+        BOT_TOKEN,
+        CHAT_ID,
+    ]
+
+    if not all(required_variables):
+
+        raise RuntimeError(
+            "One or more required environment variables "
+            "are missing. Check GitHub Secrets."
+        )
+
+    print("================================")
     print("Starting BLS monitoring.")
+    print("================================")
 
     async with async_playwright() as playwright:
 
@@ -354,12 +437,18 @@ async def main():
         )
 
         context = await browser.new_context(
-            viewport={"width": 1365, "height": 900}
+            viewport={
+                "width": 1365,
+                "height": 900
+            }
         )
 
         page = await context.new_page()
 
         try:
+
+            print("Opening BLS website...")
+
             await page.goto(
                 BLS_URL,
                 wait_until="domcontentloaded",
@@ -368,30 +457,63 @@ async def main():
 
             await page.wait_for_timeout(3000)
 
+            print("BLS website accessed.")
+
             challenges = await check_security(page)
 
             if challenges:
+
                 stop(
                     "SECURITY WARNING",
                     "BLS displayed a security or verification challenge."
                 )
 
             await login_if_needed(page)
+
             await open_appointment(page)
+
             await check_slots(page)
 
+            print("================================")
+            print("Monitoring run completed.")
+            print("================================")
+
         finally:
+
             await browser.close()
 
 
+# ==========================================
+# PROGRAM ENTRY POINT
+# ==========================================
+
 if __name__ == "__main__":
+
     try:
+
         asyncio.run(main())
-    except SystemExit:
-        raise
+
+    except MonitorStop as error:
+
+        print(
+            "Current monitoring run stopped:",
+            error
+        )
+
+        sys.exit(1)
+
     except Exception as error:
+
+        print(
+            "Unexpected monitoring error:",
+            type(error).__name__,
+            str(error)
+        )
+
         notify(
             "MONITORING ERROR",
-            f"An unexpected error occurred: {type(error).__name__}: {error}"
+            f"Unexpected error: "
+            f"{type(error).__name__}: {error}"
         )
+
         raise
